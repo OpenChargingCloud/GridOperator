@@ -18,23 +18,22 @@
 #region Usings
 
 using System.Collections.Concurrent;
-using System.Net.Sockets;
 
 using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Illias;
 using org.GraphDefined.Vanaheimr.Hermod;
-using org.GraphDefined.Vanaheimr.Hermod.SSH;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 using org.GraphDefined.Vanaheimr.Hermod.WebSocket;
 
 using cloud.charging.open.protocols.WWCP.Node;
 using cloud.charging.open.protocols.WWCP.Node.Logins;
 using cloud.charging.open.protocols.WWCP.Node.OpenADR;
+using cloud.charging.open.protocols.WWCP.Node.Serving;
 using cloud.charging.open.protocols.WWCP.Node.Streams;
 using cloud.charging.open.protocols.WWCP.Node.Connections;
 using cloud.charging.open.protocols.WWCP.Node.Certificates;
-using cloud.charging.open.protocols.WWCP.Node.SecureShell;
+using cloud.charging.open.protocols.WWCP.Node.Configuration;
 
 using cloud.charging.open.GridOperator.OpenADR;
 using cloud.charging.open.GridOperator.Configuration;
@@ -53,19 +52,20 @@ namespace cloud.charging.open.GridOperator
     /// </summary>
     /// <remarks>
     /// <para>
+    /// <b>The port and its door are the node's</b> (round 5 of
+    /// Node-Connections-Concept.md): two stream servers of WWCP_Node, one per
+    /// binding of OpenADR - the JSON messages on the port of their own, the
+    /// REST API hosted on it -, each handed by the port the WebSockets of its
+    /// subprotocol, and over SSH the sessions of its subsystem. Who signs in,
+    /// with what, and over which transport; who is in, waited for, or let go
+    /// of where its connection changed - all of that is the node's, as for a
+    /// meter reader of an energy meter or a registration authority of a PKI.
+    /// </para>
+    /// <para>
     /// <b>What connects is written down as a connection</b> of the type "VEN",
     /// one the other end makes, in the store of connections beside the
     /// configuration file, naming the VEN it is taken as. Nothing that is not
     /// written down gets in, whatever it signs in with.
-    /// </para>
-    /// <para>
-    /// <b>Who signs in is decided as at the WebSocket port of Modbus of a meter</b>,
-    /// by the same checks (<see cref="WebSocketSignIns"/>) and the same kind of
-    /// logins (<see cref="WebSocketLogins"/>): a password, a one-time password,
-    /// a TLS client certificate of a chain this grid operator accepts or the key
-    /// pin of one - and over SSH a password, a one-time password bound to the
-    /// session or an SSH key. A login of a VEN over SSH gets the subsystem of
-    /// OpenADR of its connection, and nothing else: no command line.
     /// </para>
     /// <para>
     /// <b>What it may do is what its VEN may do at the VTN</b>, decided by the
@@ -75,14 +75,13 @@ namespace cloud.charging.open.GridOperator
     /// nowhere and serves nothing else, so that the JSON API and the web
     /// interface of this grid operator are not reached through a tunnel. The
     /// VEN is the connection's - see <see cref="VENTunnelStream"/> -, and no
-    /// token is asked for.
+    /// token is asked for. Where the connection comes to name another VEN, what
+    /// is in over it is let go of here: the node does not look at the VEN.
     /// </para>
     /// <para>
     /// <b>The JSON messages of OpenADR</b> - the binding of messages - go to the
     /// same VTN: each request is the request of the REST API it stands for, put
-    /// to that VTN as over a tunnel - see GridOperator.VENMessages.cs. A
-    /// connection speaks the binding it is written down with, and no other:
-    /// over a WebSocket its subprotocol, over SSH its subsystem.
+    /// to that VTN as over a tunnel - see GridOperator.VENMessages.cs.
     /// </para>
     /// </remarks>
     public partial class GridOperator
@@ -119,29 +118,28 @@ namespace cloud.charging.open.GridOperator
                                                                           InboundTags  = [ "openadr", "ven" ]
                                                                       };
 
-        private VENServerConfiguration                        venServerSettings   = new VENServerConfiguration().Effective();
-        private StreamWebSocketServer?                        venServer;
-        private LoginSSHSignIns?                              venSSHSignIns;
+        /// <summary>
+        /// What the log tags of the VENs are.
+        /// </summary>
+        private static readonly String[]                      venLogTags          = [ "openadr", "ven" ];
+
+        /// <summary>
+        /// The stream server of the JSON messages of OpenADR: the port, its door
+        /// and its TLS.
+        /// </summary>
+        private StreamServer?                                 venMessagesServer;
+
+        /// <summary>
+        /// The stream server of the REST API of OpenADR, hosted on the port of
+        /// the messages.
+        /// </summary>
+        private StreamServer?                                 venRESTServer;
 
         /// <summary>
         /// The HTTP server of the tunnels: never listening, with nothing on it
         /// but the VTN.
         /// </summary>
         private HTTPServer?                                   tunnelServer;
-
-        private volatile Boolean                              venServerStarted;
-        private volatile Boolean                              venServerTLS;
-        private volatile Boolean                              openADROverSSHServed;
-
-        /// <summary>
-        /// How many tunnels each connection of the store is in over now, by its id.
-        /// </summary>
-        private readonly ConcurrentDictionary<String, Int32>  vensIn              = new ();
-
-        /// <summary>
-        /// The logins in over a tunnel now, and how many tunnels each.
-        /// </summary>
-        private readonly ConcurrentDictionary<String, Int32>  loginsIn            = new ();
 
         /// <summary>
         /// What a VEN came in as: its connection, and what of it let it in then -
@@ -183,26 +181,43 @@ namespace cloud.charging.open.GridOperator
         #region Properties
 
         /// <summary>
+        /// The stream server of the JSON messages of OpenADR, whose port the
+        /// local controllers connect to.
+        /// </summary>
+        public StreamServer            VENMessagesServer
+            => venMessagesServer ?? throw new InvalidOperationException("The servers of OpenADR are not built yet.");
+
+        /// <summary>
+        /// The stream server of the REST API of OpenADR, on the port of the messages.
+        /// </summary>
+        public StreamServer            VENRESTServer
+            => venRESTServer     ?? throw new InvalidOperationException("The servers of OpenADR are not built yet.");
+
+        /// <summary>
         /// Which local controllers may sign in over a WebSocket or over SSH, and with what.
         /// </summary>
-        public WebSocketLogins         WebSocketLogins         { get; private set; } = default!;
+        public WebSocketLogins         WebSocketLogins
+            => VENMessagesServer.Logins;
 
         /// <summary>
         /// Which chains the certificate of a local controller connecting over the
         /// WebSocket port of OpenADR may lead to.
         /// </summary>
-        public ClientTrustStore        ClientTrust             { get; private set; } = default!;
+        public ClientTrustStore        ClientTrust
+            => VENMessagesServer.ClientTrust;
 
         /// <summary>
         /// Who comes in at the WebSocket port of OpenADR: the sign-in checks of its door.
         /// </summary>
-        public WebSocketSignIns        VENSignIns              { get; private set; } = default!;
+        public WebSocketSignIns        VENSignIns
+            => VENMessagesServer.SignIns;
 
         /// <summary>
         /// What the WebSocket port of OpenADR presents, out of the node's store:
         /// the listener "openadr".
         /// </summary>
-        public ListenerCertificate     VENServerCertificate    { get; private set; } = default!;
+        public ListenerCertificate     VENServerCertificate
+            => VENMessagesServer.ServerCertificate;
 
         /// <summary>
         /// The VTN of the tunnels of the REST API: the VTN over HTTPS, once more,
@@ -212,40 +227,43 @@ namespace cloud.charging.open.GridOperator
 
         /// <summary>
         /// What the WebSocket server of OpenADR is configured as, with every
-        /// field filled in.
+        /// field filled in: the "webSocketServer" section.
         /// </summary>
-        public VENServerConfiguration  VENServerSettings
-            => venServerSettings;
+        public MessageServerConfiguration  VENServerSettings
+            => VENMessagesServer.Settings;
 
         /// <summary>
-        /// The WebSocket server of OpenADR, once it is built.
+        /// The WebSocket server of OpenADR, the one that listens.
         /// </summary>
-        public StreamWebSocketServer?  VENServer
-            => venServer;
+        public StreamWebSocketServer   VENServer
+            => VENMessagesServer.Server;
 
         /// <summary>
         /// Whether the WebSocket server of OpenADR is listening right now.
         /// </summary>
         public Boolean                 VENServerRunning
-            => venServerStarted;
+            => venMessagesServer?.Running == true;
 
         /// <summary>
         /// Whether the WebSocket port of OpenADR speaks TLS, as decided when it started.
         /// </summary>
         public Boolean                 VENServerTLS
-            => venServerTLS;
+            => venMessagesServer?.TLS == true;
 
         /// <summary>
         /// Whether OpenADR is served over SSH right now.
         /// </summary>
         public Boolean                 OpenADROverSSHServed
-            => openADROverSSHServed;
+            => venMessagesServer?.OverSSHServed == true;
 
         /// <summary>
-        /// The logins in over a WebSocket or over SSH now.
+        /// The logins in over a WebSocket or over SSH now, in either binding.
         /// </summary>
         public IReadOnlyList<String>   VENLoginsIn
-            => [.. loginsIn.Where(login => login.Value > 0).Select(login => login.Key)];
+            => [.. (venMessagesServer?.LoginsIn ?? []).
+                       Concat  (venRESTServer?.LoginsIn ?? []).
+                       Distinct(StringComparer.Ordinal).
+                       Order   (StringComparer.Ordinal)];
 
         #endregion
 
@@ -253,144 +271,76 @@ namespace cloud.charging.open.GridOperator
         #region (private) BuildVENServer()
 
         /// <summary>
-        /// The stores of who connects as a VEN over a WebSocket or over SSH, the
-        /// WebSocket server, the subsystems over SSH and the VTN of the tunnels.
-        /// Nothing listens yet.
+        /// The connections of the VENs, the two stream servers of OpenADR on one
+        /// port, and the VTN of the tunnels. Nothing listens yet: the node
+        /// starts the servers once its web interface listens.
         /// </summary>
         private void BuildVENServer()
         {
 
-            var directory = Path.GetDirectoryName(Path.GetFullPath(ConfigFile.Path)) ?? ".";
-
-            venServerSettings = (ReadTheVENServer() ?? new VENServerConfiguration()).Effective();
-
             #region The connections: VENs that connect, over OpenADR only
 
-            Connections = new ConnectionStore(
-                              Path.Combine(directory, ConnectionStore.DefaultDirectoryName),
-                              TimeProvider,
-                              NodeNoun
-                          ) {
+            // A VEN, and nothing else: it connects, and this grid operator
+            // connects to nothing.
+            UseConnections(
+                new ConnectionRules {
+                    Types                  = [ ConnectionType.VEN ],
+                    Outbound               = false,
+                    OCPP1_6                = false,
+                    NamesTheNodeItLeadsTo  = false
+                },
+                $"gridoperator@{Environment.MachineName}",
+                "openadr"
+            );
 
-                              // A VEN, and nothing else: it connects, and this
-                              // grid operator connects to nothing.
-                              Rules = new ConnectionRules {
-                                          Types                  = [ ConnectionType.VEN ],
-                                          Outbound               = false,
-                                          OCPP1_6                = false,
-                                          NamesTheNodeItLeadsTo  = false
-                                      }
-
-                          };
-
-            Connections.OnConnectionsChanged += SayWhichVENIsWaitedFor;
             Connections.OnConnectionsChanged += LetGoOfWhatIsNoLongerLetIn;
-            Connections.OnNotice             += (level, message) => Log.Log(level, message, "openadr", "connections");
-
-            // What every node that keeps connections has, though this one makes
-            // none: the key its connections would sign in over SSH with.
-            SshKey = new SshClientKey(
-                         Path.Combine(Connections.Path, SshClientKey.DirectoryName),
-                         $"gridoperator@{Environment.MachineName}",
-                         NodeNoun:  NodeNoun
-                     );
-
-            SshKey.OnNotice += (level, message) => Log.Log(level, message, "openadr", "connections", "ssh", "security");
 
             #endregion
 
-            #region What it presents, out of the node's store
+            #region The port: the JSON messages, and the REST API hosted on it
 
-            ListenerCertificates.KeepServingLast(VENListener);
-
-            VENServerCertificate = ListenerCertificates.For(VENListener, "the WebSocket port of OpenADR");
-
-            #endregion
-
-            #region The two stores of who signs in
-
-            ClientTrust      = new ClientTrustStore(
-                                   Path.Combine(directory, ClientTrustStore.DefaultDirectoryName),
-                                   TimeProvider,
-                                   NodeNoun,
-                                   "local controller"
-                               );
-
-            ClientTrust.OnNotice += (level, message) => Log.Log(level, message, "openadr", "tls", "trust");
-
-            ClientTrust.KeepToItsOwner();
-
-            WebSocketLogins  = new WebSocketLogins(
-                                   Path.Combine(directory, WebSocketLogins.DefaultFileName),
-                                   TimeProvider,
-                                   NodeNoun,
-                                   LoginNoun: "local controller"
-                               );
-
-            WebSocketLogins.OnNotice += (level, message) => Log.Log(level, message, "openadr", "ven", "auth");
-
-            if (!WebSocketLogins.TryLoad(out var loginsError))
-                throw new InvalidOperationException($"{loginsError} Repair or remove it and start again.");
-
-            WebSocketLogins.OnChanged += () => {
-
-                if (venServer is not null)
-                    VENSignIns.ApplyLogins(venServer);
-
-                RecheckSSHSessions();
-
-            };
-
-            #endregion
-
-            #region The door of the WebSocket port
-
-            VENSignIns = new WebSocketSignIns(
-                             Logins:               WebSocketLogins,
-                             ClientTrust:          ClientTrust,
-                             SignInBrake:          SignInBrake,
-                             Log:                  Log,
-                             Authentications:      () => venServerSettings.ClientAuthentication ?? VENServerConfiguration.DefaultClientAuthentication,
-                             OverTLS:              () => venServerTLS,
-                             ChecksRevocation:     () => venServerSettings.CheckCertificateRevocation == true,
-                             SaysSignIns:          () => true,
-                             // Of either binding: which one it speaks is said by
-                             // the subprotocol it asks for, and checked against
-                             // the connection by ValidateVEN.
-                             InboundConnectionOf:  (server, name) => InboundConnectionOf(ProtocolVersion.OpenADR(OpenADRBinding.REST),     name) ??
-                                                                     InboundConnectionOf(ProtocolVersion.OpenADR(OpenADRBinding.Messages), name),
-                             LetInAsInbound:       LetInAsInbound,
-                             LetInOthers:          (connection, login, how, detail, byCertificate) =>
-                                                       $"'{login}' is no local controller that connects here: no connection is written down that comes under that name",
-                             Words:                VENWords
-                         );
-
-            #endregion
-
-            #region The server
-
-            venServer = new StreamWebSocketServer(
-                            venServerSettings.Address,
-                            venServerSettings.TCPPort ?? VENServerConfiguration.DefaultTCPPort,
-                            [ OpenADRWireNames.RestSubprotocol ],
-                            $"OpenChargingCloud {Kind.Product} v{Version}",
-                            I18NString.Create($"The VENs of this {NodeNoun}, over OpenADR"),
-                            null,
-                            VENSignIns.ValidateCertificate,
-                            true,
-                            venServerSettings.CheckCertificateRevocation,
-                            MessageSubprotocols: [ OpenADRWireNames.Subprotocol ]
+            var setup = new MessageServerSetup(
+                            Configuration:        ReadTheVENServer(),
+                            DefaultTCPPort:       VENServerConfiguration.DefaultTCPPort,
+                            Listener:             VENListener,
+                            LoginNoun:            "local controller",
+                            Words:                VENWords,
+                            LogTags:              venLogTags,
+                            SectionName:          VENServerConfiguration.SectionName,
+                            SubDirectory:         null,
+                            DefaultSubprotocols:  [ OpenADRWireNames.Subprotocol ],
+                            Port:                 VENServerPort
                         );
 
-            // A UDP port is opened by nobody who did not ask for it.
-            venServer.AcceptHTTP3 = false;
+            venMessagesServer = AddStreamServer(
+                                    new StreamServerProtocol(
+                                        Name:           "OpenADR",
+                                        Version:        ProtocolVersion.OpenADR(OpenADRBinding.Messages),
+                                        Subprotocols:   [ OpenADRWireNames.Subprotocol ],
+                                        SshSubsystem:   OpenADRWireNames.SshSubsystem,
+                                        Serve:          null,
+                                        ServeMessages:  ServeMessagesOverWebSocket,
+                                        ServeOverSSH:   ServeMessagesOverSSH
+                                    ),
+                                    setup
+                                );
 
-            venServer.OnValidateWebSocketConnection += ValidateVEN;
-            VENSignIns.ApplyLogins(venServer);
+            venRESTServer     = HostStreamServer(
+                                    venMessagesServer,
+                                    new StreamServerProtocol(
+                                        Name:           "OpenADR REST",
+                                        Version:        ProtocolVersion.OpenADR(OpenADRBinding.REST),
+                                        Subprotocols:   [ OpenADRWireNames.RestSubprotocol ],
+                                        SshSubsystem:   OpenADRWireNames.RestSshSubsystem,
+                                        Serve:          ServeTunnel
+                                    ),
+                                    setup with {
+                                        Configuration        = null,
+                                        DefaultSubprotocols  = [ OpenADRWireNames.RestSubprotocol ]
+                                    }
+                                );
 
-            venServer.OnStreamConnection += (connection, stream) => _ = ServeOverWebSocket(connection, stream);
-
-            BuildVENMessages(venServer);
+            BuildVENMessages();
 
             #endregion
 
@@ -419,36 +369,6 @@ namespace cloud.charging.open.GridOperator
 
             #endregion
 
-            #region OpenADR over SSH, on the node's SSH server
-
-            venSSHSignIns = new LoginSSHSignIns(
-                                WebSocketLogins,
-                                OpenADRWireNames.RestSshSubsystem,
-                                () => openADROverSSHServed,
-                                TimeProvider,
-                                () => SSHSubsystems.Select(subsystem => subsystem.Name),
-                                SubsystemOf: login => Connections.Connections.FirstOrDefault(entry => entry.Inbound &&
-                                                                                                      entry.Use         == ConnectionUse.OpenADR &&
-                                                                                                      entry.InboundName == login.ToString()) is ConnectionEntry entry
-                                                          ? OpenADRWireNames.SshSubsystemOf(entry.OpenADRBinding)
-                                                          : OpenADRWireNames.RestSshSubsystem
-                            );
-
-            venSSHSignIns.OnNotice += (level, message) => Log.Log(level, message, "openadr", "ven", "auth", "ssh");
-
-            AddSSHSignIns(venSSHSignIns);
-
-            #endregion
-
-            Log.Info(
-                venServerSettings.IsEnabled
-                    ? $"The WebSocket server of OpenADR will listen on {venServerSettings.Address}:{venServerSettings.TCPPort}, " +
-                      $"speaking {OpenADRWireNames.Subprotocol} and {OpenADRWireNames.RestSubprotocol}" +
-                      (venServerSettings.TakesSSH ? $", and over the SSH subsystems {OpenADRWireNames.SshSubsystem} and {OpenADRWireNames.RestSshSubsystem} as well." : ".")
-                    : "The WebSocket server of OpenADR is switched off; no local controller connects over a WebSocket or over SSH.",
-                "openadr", "ven"
-            );
-
         }
 
         #endregion
@@ -460,7 +380,7 @@ namespace cloud.charging.open.GridOperator
         /// the grid operator starts.
         /// </summary>
         /// <exception cref="InvalidOperationException">When the section says something this grid operator cannot do.</exception>
-        private VENServerConfiguration? ReadTheVENServer()
+        private MessageServerConfiguration? ReadTheVENServer()
         {
 
             if (!ConfigFile.TryLoadDocument(out var document, out _) ||
@@ -471,7 +391,12 @@ namespace cloud.charging.open.GridOperator
             if (section is not JObject json)
                 throw new InvalidOperationException($"'{ConfigFile.Path}': '{VENServerConfiguration.SectionName}' must be an object: the WebSocket server of OpenADR.");
 
-            if (!VENServerConfiguration.TryParse(json, out var configuration, out var error))
+            if (!MessageServerConfiguration.TryParse(json,
+                                                     VENServerConfiguration.SectionName,
+                                                     out var configuration,
+                                                     out var error,
+                                                     [ OpenADRWireNames.Subprotocol ],
+                                                     NodeNoun))
                 throw new InvalidOperationException($"'{ConfigFile.Path}': {error}");
 
             return configuration;
@@ -480,268 +405,49 @@ namespace cloud.charging.open.GridOperator
 
         #endregion
 
-        #region (private) StartVENServer() / StopVENServer()
+        #region (private) StopVENs()
 
         /// <summary>
-        /// Start listening for the local controllers, where it is meant to - and
-        /// serve OpenADR over SSH, where the section says so.
+        /// Let go of whatever is served to the local controllers, before the node
+        /// stops its servers.
         /// </summary>
-        private async Task StartVENServer()
-        {
+        private Task StopVENs()
 
-            if (venServerStarted || !venServerSettings.IsEnabled || venServer is null)
-            {
-                SayWhichVENIsWaitedFor();
-                return;
-            }
-
-            var wantsTLS = (venServerSettings.ClientAuthentication ?? VENServerConfiguration.DefaultClientAuthentication).Any(authentication => authentication.IsOverTLS());
-
-            venServerTLS = wantsTLS && VENServerCertificate.Choose() is not null;
-
-            venServer.ServerCertificateChainSelector = venServerTLS
-                                                           ? (server, client) => VENServerCertificate.Current
-                                                           : null;
-
-            if (wantsTLS && !venServerTLS)
-                Log.Warning(
-                    "HTTP authentication over TLS or a TLS client certificate is configured, but there is no server certificate - so the " +
-                    "WebSocket port of OpenADR is unencrypted and only HTTP authentication without TLS can be used on it. Make a TLS server " +
-                    $"identity for the listener '{VENListener}'; the port encrypts from the next start.",
-                    "openadr", "ven", "tls"
-                );
-
-            try
-            {
-                await venServer.Start();
-            }
-            catch (SocketException problem)
-            {
-                throw new PortUnavailableException(
-                          venServerSettings.TCPPort ?? VENServerConfiguration.DefaultTCPPort,
-                          problem,
-                          VENServerPort
-                      );
-            }
-
-            venServerStarted = true;
-
-            Log.Notice(
-                $"The local controllers connect to {(venServerTLS ? "wss" : "ws")}://{venServerSettings.Address}:{venServerSettings.TCPPort}/<its name> " +
-                $"({(venServerTLS ? "TLS" : "unencrypted")}, {Wording.Counted(WebSocketLogins.EnabledCount, "login")}, {Wording.Counted(ClientTrust.EnabledCount, "accepted chain")}).",
-                "openadr", "ven"
-            );
-
-            if (venServerSettings.TakesSSH)
-                ServeOpenADROverSSH();
-
-            SayWhichVENIsWaitedFor();
-
-        }
-
-        /// <summary>
-        /// Stop listening for the local controllers: whoever is in is let go of.
-        /// </summary>
-        private async Task StopVENServer()
-        {
-
-            await vensStopping.CancelAsync();
-
-            if (!venServerStarted)
-                return;
-
-            venServerStarted = false;
-
-            StopServingOpenADROverSSH();
-
-            if (venServer is not null)
-                await venServer.Shutdown($"The {NodeNoun} is shutting down.");
-
-            Log.Info("The WebSocket server of OpenADR has stopped listening.", "openadr", "ven");
-
-        }
-
-        #endregion
-
-        #region (private) ServeOpenADROverSSH() / StopServingOpenADROverSSH()
-
-        private void ServeOpenADROverSSH()
-        {
-
-            if (openADROverSSHServed)
-                return;
-
-            openADROverSSHServed = true;
-
-            try
-            {
-
-                AddSSHSubsystem(new SSHSubsystem(
-                                    OpenADRWireNames.RestSshSubsystem,
-                                    OpenADROverSSHLabel,
-                                    ServeOverSSH
-                                ));
-
-                AddSSHSubsystem(new SSHSubsystem(
-                                    OpenADRWireNames.SshSubsystem,
-                                    OpenADRMessagesOverSSHLabel,
-                                    ServeMessagesOverSSH
-                                ));
-
-            }
-            catch (Exception e)
-            {
-                openADROverSSHServed = false;
-                Log.Critical($"OpenADR over SSH could not be served: {e.Message}", "openadr", "ven", "ssh");
-                return;
-            }
-
-            if (!SSHEnabled)
-                Log.Warning($"OpenADR over SSH is switched on, but the SSH server of this {NodeNoun} is off - so no local controller can connect over SSH.",
-                            "openadr", "ven", "ssh");
-
-            else
-                Log.Notice($"The local controllers may connect over SSH as well: {SSHURL}, subsystems {OpenADRWireNames.SshSubsystem} and {OpenADRWireNames.RestSshSubsystem}, host key {SSHHostKey ?? "not known yet"}.",
-                           "openadr", "ven", "ssh");
-
-        }
-
-        private void StopServingOpenADROverSSH()
-        {
-
-            if (!openADROverSSHServed)
-                return;
-
-            openADROverSSHServed = false;
-
-            RemoveSSHSubsystem(OpenADRWireNames.RestSshSubsystem);
-            RemoveSSHSubsystem(OpenADRWireNames.SshSubsystem);
-
-        }
+            => vensStopping.CancelAsync();
 
         #endregion
 
 
-        #region (private) ServeOverSSH(Context, CancellationToken)
+        #region (private) ServeTunnel(Connection, CancellationToken)
 
         /// <summary>
-        /// One session of the subsystem of the REST API of OpenADR: let in where
-        /// its login is written down as a VEN that connects over SSH, and served
-        /// until it ends.
+        /// One connection of the REST API of OpenADR - over a WebSocket or over
+        /// SSH, let in by the node as the connection it came under: the stream
+        /// of HTTP/1.1 to the VTN of the tunnels, as the VEN that connection
+        /// names, until it ends or is let go of.
         /// </summary>
-        private async ValueTask ServeOverSSH(SshSubsystemContext  Context,
-                                             CancellationToken    CancellationToken)
+        private async Task ServeTunnel(StreamConnection   Connection,
+                                       CancellationToken  CancellationToken)
         {
 
-            var login  = Context.Session.Username;
-            var peer   = Context.Session.Peer;
-            var from   = peer?.ToString() ?? "somewhere";
-
-            if (InboundConnectionOf(ProtocolVersion.OpenADR(OpenADRBinding.REST), login.ToString()) is not ConnectionEntry entry)
-            {
-                Log.Warning($"'{login}' asked for OpenADR over SSH from {from}, and is no local controller that connects here: no connection is written down that comes under that name.",
-                            "openadr", "ven", "ssh", "auth");
-                return;
-            }
-
-            if (!entry.IsSSH)
-            {
-                Log.Warning($"'{login}' connects to this {NodeNoun} over a WebSocket, and came over SSH from {from}.", "openadr", "ven", "ssh", "auth");
-                return;
-            }
-
-            if (!entry.AutoConnect)
-            {
-                Log.Warning($"'{login}' is the name '{entry.Description.FirstText()}' comes under, a connection that is switched off.", "openadr", "ven", "ssh", "auth");
-                return;
-            }
-
-            using var both = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken, vensStopping.Token);
-
-            await Serve(entry,
-                        login,
-                        Context.Channel.AsStream(),
-                        IPSocket.Zero,
-                        peer ?? IPSocket.Zero,
-                        "SSH",
-                        both.Token);
-
-        }
-
-        #endregion
-
-        #region (private) ServeOverWebSocket(Connection, Stream)
-
-        /// <summary>
-        /// One WebSocket of the REST API of OpenADR, let in by its door as the
-        /// connection it came under: served until it ends.
-        /// </summary>
-        private async Task ServeOverWebSocket(WebSocketServerConnection  Connection,
-                                              WebSocketMessageStream     Stream)
-        {
-
-            if (Connection.TryGetCustomData(InboundConnectionKey) is not String id ||
-                Connections.Connections.FirstOrDefault(entry => entry.Id == id) is not ConnectionEntry entry ||
-                entry.InboundName is not String name)
-            {
-                // The door lets in nothing else; should it ever, nothing is served.
-                Log.Warning($"A WebSocket of OpenADR from {Connection.RemoteSocket} came in as no local controller that connects here, and is closed.", "openadr", "ven", "auth");
-                Stream.Dispose();
-                return;
-            }
-
-            await Serve(entry,
-                        User_Id.Parse(name),
-                        Stream,
-                        Connection.LocalSocket,
-                        Connection.RemoteSocket,
-                        venServerTLS ? "WebSocket TLS" : "WebSocket",
-                        vensStopping.Token,
-                        because => Connection.Close(WebSocketFrame.ClosingStatusCode.PolicyViolation, because));
-
-        }
-
-        #endregion
-
-        #region (private) Serve(Entry, Login, Stream, LocalSocket, RemoteSocket, Transport, CancellationToken, Close = null)
-
-        /// <summary>
-        /// Serve the REST API of the VTN over the given stream to what came in as
-        /// the given connection, as the VEN that connection names - until it
-        /// ends, or is let go of as its connection is no longer what let it in.
-        /// </summary>
-        /// <param name="Close">How what the stream goes over is closed, where ending the stream does not close it: a WebSocket.</param>
-        private async Task Serve(ConnectionEntry      Entry,
-                                 User_Id              Login,
-                                 Stream               Stream,
-                                 IPSocket             LocalSocket,
-                                 IPSocket             RemoteSocket,
-                                 String               Transport,
-                                 CancellationToken    CancellationToken,
-                                 Func<String, Task>?  Close   = null)
-        {
-
-            var ven     = Entry.VEN ?? "";
-            var tunnel  = new VENTunnelStream(Stream, ven, Entry.Id, Login.ToString(), Transport);
+            var entry   = Connection.Connection;
+            var ven     = entry.VEN ?? "";
+            var remote  = IPSocket.TryParse(Connection.Peer) ?? IPSocket.Zero;
+            var tunnel  = new VENTunnelStream(Connection.Stream, ven, entry.Id, Connection.Login.ToString(), Connection.Transport);
             var key     = new Object();
 
-            using var letGo = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
+            using var letGo = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken, vensStopping.Token);
 
             venTunnels[key] = new VENTunnel(
-                                  VENDoor.Of(Entry),
-                                  Login,
+                                  VENDoor.Of(entry),
+                                  Connection.Login,
                                   async because => {
-
                                       try { letGo.Cancel(); } catch (ObjectDisposedException) { }
                                       try { await tunnel.DisposeAsync(); } catch { }
-
-                                      if (Close is not null)
-                                          try { await Close(because); } catch { }
-
                                   }
                               );
 
-            VENCameIn(Entry, Login, RemoteSocket, Transport, "speaking the REST API of OpenADR in a tunnel");
+            VENCameIn(entry, Connection.Login, Connection.Peer, Connection.Transport, "speaking the REST API of OpenADR in a tunnel");
 
             try
             {
@@ -752,8 +458,8 @@ namespace cloud.charging.open.GridOperator
                 // the tunnel, as of a TCP connection: the VEN connects again.
                 await tunnelServer!.HandleHTTPStreamAsync(
                           tunnel,
-                          LocalSocket,
-                          RemoteSocket,
+                          IPSocket.Zero,
+                          remote,
                           CancellationToken: letGo.Token
                       );
 
@@ -767,7 +473,7 @@ namespace cloud.charging.open.GridOperator
 
                 try { await tunnel.DisposeAsync(); } catch { }
 
-                VENWentOut(Entry, Login, Transport);
+                VENWentOut(Connection.Login, Connection.Transport);
 
             }
 
@@ -775,52 +481,34 @@ namespace cloud.charging.open.GridOperator
 
         #endregion
 
-        #region (private) VENCameIn(Entry, Login, RemoteSocket, Transport, Speaking) / VENWentOut(Entry, Login, Transport)
+        #region (private) VENCameIn(Entry, Login, Peer, Transport, Speaking) / VENWentOut(Login, Transport)
 
         /// <summary>
-        /// What came in as the given connection is in: counted, written down as
-        /// connected, and said.
+        /// What came in as the given connection is in: said, with the VEN it is
+        /// taken as. That it is connected the node writes down.
         /// </summary>
         private void VENCameIn(ConnectionEntry  Entry,
                                User_Id          Login,
-                               IPSocket         RemoteSocket,
+                               String           Peer,
                                String           Transport,
                                String           Speaking)
         {
 
             var ven = Entry.VEN ?? "";
 
-            vensIn.  AddOrUpdate(Entry.Id,          1, (_, count) => count + 1);
-            loginsIn.AddOrUpdate(Login.ToString(),  1, (_, count) => count + 1);
-
-            Record(Entry, ConnectionStatus.Connected, $"'{Login}' is connected over {Transport}, as the VEN '{ven}', {Speaking}.");
-
-            Log.Info($"'{Login}' connected from {RemoteSocket} over {Transport}, as the VEN '{ven}', {Speaking}" +
+            Log.Info($"'{Login}' connected from {Peer} over {Transport}, as the VEN '{ven}', {Speaking}" +
                      (OpenADR.Login(ven) is null ? $" - which is no local controller of this {NodeNoun}, so every request is refused." : "."),
                      "openadr", "ven", "connections");
 
         }
 
         /// <summary>
-        /// What came in as the given connection went: no longer counted, and
-        /// waited for again where nothing else of it is in.
+        /// What came in went.
         /// </summary>
-        private void VENWentOut(ConnectionEntry  Entry,
-                                User_Id          Login,
-                                String           Transport)
+        private void VENWentOut(User_Id  Login,
+                                String   Transport)
         {
-
-            loginsIn.AddOrUpdate(Login.ToString(), 0, (_, count) => Math.Max(count - 1, 0));
-            var left = vensIn.AddOrUpdate(Entry.Id, 0, (_, count) => Math.Max(count - 1, 0));
-
             Log.Info($"'{Login}' is no longer connected over {Transport}.", "openadr", "ven", "connections");
-
-            if (left == 0)
-            {
-                vensIn.TryRemove(KeyValuePair.Create(Entry.Id, 0));
-                SayWhichVENIsWaitedFor();
-            }
-
         }
 
         #endregion
@@ -828,10 +516,11 @@ namespace cloud.charging.open.GridOperator
         #region (private) LetGoOfWhatIsNoLongerLetIn() / WhyNoLongerLetIn(Door)
 
         /// <summary>
-        /// Let go of every VEN in now whose connection is no longer what let it
-        /// in - removed, switched off, or written down otherwise: another
-        /// binding, transport, name or VEN. It connects again, and is let in as
-        /// its connection says then, or not at all.
+        /// Let go of every VEN in now whose connection names another VEN than
+        /// the one it came in as - the node lets go of what is removed, switched
+        /// off, or written down for another binding, transport or name, and does
+        /// not look at the VEN. It connects again, and is let in as its
+        /// connection says then.
         /// </summary>
         private void LetGoOfWhatIsNoLongerLetIn()
         {
@@ -851,76 +540,16 @@ namespace cloud.charging.open.GridOperator
         }
 
         /// <summary>
-        /// Why what came in as the given door is no longer let in - or null,
-        /// where its connection is still what let it in.
+        /// Why what came in as the given door is no longer let in here - or null,
+        /// where its connection still names the VEN it came in as, or where it
+        /// is the node's to let go of.
         /// </summary>
         private String? WhyNoLongerLetIn(VENDoor Door)
-        {
 
-            var now = Connections?.Connections.FirstOrDefault(entry => entry.Id == Door.ConnectionId);
-
-            if (now is null)
-                return "its connection was removed";
-
-            if (!now.AutoConnect)
-                return "its connection was switched off";
-
-            if (now.OpenADRBinding != Door.Binding)
-                return $"its connection speaks {(now.OpenADRBinding == OpenADRBinding.Messages ? "the JSON messages" : "the REST API")} of OpenADR now";
-
-            if (now.IsSSH != Door.OverSSH)
-                return $"its connection comes over {(now.IsSSH ? "SSH" : "a WebSocket")} now";
-
-            if (now.InboundName != Door.Name)
-                return $"its connection comes under the name '{now.InboundName}' now";
-
-            if (now.VEN != Door.VEN)
-                return $"its connection is the VEN '{now.VEN}' now";
-
-            return null;
-
-        }
-
-        #endregion
-
-        #region (private) SayWhichVENIsWaitedFor()
-
-        /// <summary>
-        /// Say of every connection of a VEN that is not in now that it is waited
-        /// for - or why nothing can come.
-        /// </summary>
-        private void SayWhichVENIsWaitedFor()
-        {
-
-            if (Connections is null)
-                return;
-
-            foreach (var entry in Connections.Connections.Where(entry => entry.Inbound).ToArray())
-            {
-
-                if (vensIn.ContainsKey(entry.Id))
-                    continue;
-
-                var name  = entry.InboundName;
-
-                var what  = !entry.AutoConnect
-                                ? $"'{name}' is not let in: this connection is switched off."
-                                : entry.IsSSH
-                                      ? openADROverSSHServed && SSHEnabled
-                                            ? $"Waiting for '{name}' to connect over SSH."
-                                            : $"'{name}' can not connect: this {NodeNoun} serves no OpenADR over SSH."
-                                      : venServerStarted
-                                            ? $"Waiting for '{name}' to connect."
-                                            : $"'{name}' can not connect: the WebSocket server of OpenADR of this {NodeNoun} is not listening.";
-
-                if (ConnectionStates.TryGetValue(entry.Id, out var state) && state.Status == ConnectionStatus.Waiting && state.Said == what)
-                    continue;
-
-                Record(entry, ConnectionStatus.Waiting, what);
-
-            }
-
-        }
+            => Connections?.Connections.FirstOrDefault(entry => entry.Id == Door.ConnectionId) is ConnectionEntry now &&
+               now.VEN != Door.VEN
+                   ? $"its connection is the VEN '{now.VEN}' now"
+                   : null;
 
         #endregion
 

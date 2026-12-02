@@ -31,6 +31,9 @@ using org.GraphDefined.Vanaheimr.Hermod.WebSocket;
 using cloud.charging.open.protocols.OpenADRv3.Messaging;
 using cloud.charging.open.protocols.WWCP.Node;
 using cloud.charging.open.protocols.WWCP.Node.OpenADR;
+using cloud.charging.open.protocols.WWCP.Node.Serving;
+
+using Serving = cloud.charging.open.protocols.WWCP.Node.Serving;
 using cloud.charging.open.protocols.WWCP.Node.Streams;
 using cloud.charging.open.protocols.WWCP.Node.Connections;
 using cloud.charging.open.protocols.WWCP.Node.SecureShell;
@@ -174,21 +177,16 @@ namespace cloud.charging.open.GridOperator
         #endregion
 
 
-        #region (private) BuildVENMessages(Server)
+        #region (private) BuildVENMessages()
 
         /// <summary>
-        /// Serve the JSON messages of OpenADR on the given WebSocket server, and
-        /// make what serves them over SSH; and tell the subscriptions made over
-        /// them.
+        /// Make what serves the JSON messages of OpenADR over SSH - framed by
+        /// HELLO and WELCOME, as the local controllers speak them -, and tell
+        /// the subscriptions made over them. Over a WebSocket the stream server
+        /// of the messages hands on each text message whole.
         /// </summary>
-        private void BuildVENMessages(StreamWebSocketServer Server)
+        private void BuildVENMessages()
         {
-
-            Server.OnMessageConnection       += connection => ServeMessagesOverWebSocket(Server, connection);
-            Server.OnTextMessageOf            = (connection, text) => venMessageSessions.TryGetValue(connection, out var session)
-                                                                          ? session.Endpoint.ReceiveAsync(text)
-                                                                          : Task.CompletedTask;
-            Server.OnMessageConnectionEnded  += connection => EndMessages(connection, "the WebSocket ended");
 
             venMessageServer = new SshMessageServer(new SshMessageServerOptions {
                                    Subsystem     = OpenADRWireNames.SshSubsystem,
@@ -216,132 +214,62 @@ namespace cloud.charging.open.GridOperator
 
         #endregion
 
-        #region (private) ValidateVEN(Timestamp, Server, Connection, EventTrackingId, CancellationToken)
+
+        #region (private) ServeMessagesOverWebSocket(Connection, CancellationToken)
 
         /// <summary>
-        /// The door of the WebSocket port of OpenADR: who signs in, as the
-        /// connection of a VEN - and then in the binding that connection is
-        /// written down with, by the subprotocol it asks for.
+        /// A WebSocket of the JSON messages of OpenADR, let in by the node as the
+        /// connection it came under: each text message to the end of the
+        /// messages, until the WebSocket ends or is let go of.
         /// </summary>
-        private async Task<HTTPResponse?> ValidateVEN(DateTimeOffset             Timestamp,
-                                                      AWebSocketEndpoint         Server,
-                                                      WebSocketServerConnection  Connection,
-                                                      EventTracking_Id           EventTrackingId,
-                                                      CancellationToken          CancellationToken)
+        private async Task ServeMessagesOverWebSocket(MessageConnection  Connection,
+                                                      CancellationToken  CancellationToken)
         {
 
-            if (await VENSignIns.Validate(Timestamp, Server, Connection, EventTrackingId, CancellationToken) is HTTPResponse refused)
-                return refused;
-
-            if (Connection.TryGetCustomData(InboundConnectionKey) is String id &&
-                Connections.Connections.FirstOrDefault(entry => entry.Id == id) is ConnectionEntry entry)
-            {
-
-                var spoken   = OpenADRWireNames.SubprotocolOf(entry.OpenADRBinding);
-                var offered  = Connection.HTTPRequest?.SecWebSocketProtocol.ToArray() ?? [];
-
-                if (!offered.Contains(spoken))
-                {
-
-                    Log.Warning($"'{entry.InboundName}' signed in from {Connection.RemoteSocket} asking for {(offered.Length == 0 ? "no subprotocol" : String.Join(", ", offered))}, " +
-                                $"and its connection speaks {spoken}: it is not let in.",
-                                "openadr", "ven", "auth");
-
-                    // As the door of WWCP_Node has it: a connection without
-                    // the request it came with is refused all the same.
-                    if (Connection.HTTPRequest is null)
-                        throw new InvalidOperationException(
-                                  $"'{entry.InboundName}' reached the WebSocket port of OpenADR without an HTTP request; refusing it."
-                              );
-
-                    return new HTTPResponse.Builder(Connection.HTTPRequest) {
-                               HTTPStatusCode  = HTTPStatusCode.BadRequest,
-                               Server          = Server.HTTPServiceName,
-                               Connection      = org.GraphDefined.Vanaheimr.Hermod.HTTP.ConnectionType.Close
-                           }.AsImmutable;
-
-                }
-
-            }
-
-            return null;
-
-        }
-
-        #endregion
-
-
-        #region (private) ServeMessagesOverWebSocket(Server, Connection)
-
-        /// <summary>
-        /// A WebSocket of the JSON messages of OpenADR, let in by its door as
-        /// the connection it came under.
-        /// </summary>
-        private void ServeMessagesOverWebSocket(StreamWebSocketServer      Server,
-                                                WebSocketServerConnection  Connection)
-        {
-
-            if (Connection.TryGetCustomData(InboundConnectionKey) is not String id ||
-                Connections.Connections.FirstOrDefault(entry => entry.Id == id) is not ConnectionEntry entry ||
-                entry.InboundName is not String name)
-            {
-                // The door lets in nothing else; should it ever, nothing is served.
-                Log.Warning($"A WebSocket of OpenADR from {Connection.RemoteSocket} came in as no local controller that connects here, and is closed.", "openadr", "ven", "auth");
-                _ = Connection.Close(WebSocketFrame.ClosingStatusCode.PolicyViolation, "Not let in.");
-                return;
-            }
+            using var both = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken, vensStopping.Token);
 
             StartMessages(Connection,
-                          entry,
-                          User_Id.Parse(name),
-                          Connection.RemoteSocket,
-                          venServerTLS ? "WebSocket TLS" : "WebSocket",
-                          async (text, cancellationToken) => await Server.SendTextMessage(Connection, text, CancellationToken: cancellationToken) == SentStatus.Success,
-                          because => Connection.Close(WebSocketFrame.ClosingStatusCode.PolicyViolation, because));
+                          Connection.Connection,
+                          Connection.Login,
+                          Connection.Peer,
+                          Connection.Transport,
+                          Connection.Channel.Send,
+                          Connection.Channel.Close);
+
+            try
+            {
+                await foreach (var text in Connection.Channel.Received.ReadAllAsync(both.Token))
+                    if (venMessageSessions.TryGetValue(Connection, out var session))
+                        await session.Endpoint.ReceiveAsync(text);
+            }
+            catch (OperationCanceledException) when (both.IsCancellationRequested)
+            { }
+            finally
+            {
+                EndMessages(Connection, "the WebSocket ended");
+            }
 
         }
 
         #endregion
 
-        #region (private) ServeMessagesOverSSH(Context, CancellationToken)
+        #region (private) ServeMessagesOverSSH(Connection, CancellationToken)
 
         /// <summary>
-        /// One session of the subsystem of the JSON messages of OpenADR: let in
-        /// where its login is written down as a VEN that connects over SSH in the
-        /// binding of messages, and served until it ends.
+        /// One session of the subsystem of the JSON messages of OpenADR, let in
+        /// by the node as a connection of messages over SSH: served by the
+        /// message server of the subsystem until it ends or is let go of.
         /// </summary>
-        private async ValueTask ServeMessagesOverSSH(SshSubsystemContext  Context,
-                                                     CancellationToken    CancellationToken)
+        private async Task ServeMessagesOverSSH(Serving.SshConnection  Connection,
+                                                CancellationToken  CancellationToken)
         {
-
-            var login  = Context.Session.Username;
-            var from   = Context.Session.Peer?.ToString() ?? "somewhere";
-
-            if (InboundConnectionOf(ProtocolVersion.OpenADR(OpenADRBinding.Messages), login.ToString()) is not ConnectionEntry entry)
-            {
-                Log.Warning($"'{login}' asked for the JSON messages of OpenADR over SSH from {from}, and is no local controller that connects here in that binding.",
-                            "openadr", "ven", "ssh", "auth");
-                return;
-            }
-
-            if (!entry.IsSSH)
-            {
-                Log.Warning($"'{login}' connects to this {NodeNoun} over a WebSocket, and came over SSH from {from}.", "openadr", "ven", "ssh", "auth");
-                return;
-            }
-
-            if (!entry.AutoConnect)
-            {
-                Log.Warning($"'{login}' is the name '{entry.Description.FirstText()}' comes under, a connection that is switched off.", "openadr", "ven", "ssh", "auth");
-                return;
-            }
 
             if (venMessageServer is null)
                 return;
 
             using var both = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken, vensStopping.Token);
 
-            await venMessageServer.ServeAsync(Context, both.Token);
+            await venMessageServer.ServeAsync(Connection.Context, both.Token);
 
         }
 
@@ -365,7 +293,7 @@ namespace cloud.charging.open.GridOperator
             StartMessages(Connection,
                           entry,
                           Connection.Username,
-                          Connection.RemoteSocket,
+                          Connection.RemoteSocket.ToString(),
                           "SSH",
                           async (text, cancellationToken) => await Connection.SendTextMessage(text, cancellationToken) == SentStatus.Success,
                           because => Connection.Close(org.GraphDefined.Vanaheimr.Hermod.Messaging.MessageCloseCode.PolicyViolation, because));
@@ -374,7 +302,7 @@ namespace cloud.charging.open.GridOperator
 
         #endregion
 
-        #region (private) StartMessages(Key, Entry, Login, RemoteSocket, Transport, Send, Close) / EndMessages(Key, Because)
+        #region (private) StartMessages(Key, Entry, Login, Peer, Transport, Send, Close) / EndMessages(Key, Because)
 
         /// <summary>
         /// Serve the JSON messages of OpenADR over what came in as the given
@@ -390,7 +318,7 @@ namespace cloud.charging.open.GridOperator
         private void StartMessages(Object                                          Key,
                                    ConnectionEntry                                 Entry,
                                    User_Id                                         Login,
-                                   IPSocket                                        RemoteSocket,
+                                   String                                          Peer,
                                    String                                          Transport,
                                    Func<String, CancellationToken, Task<Boolean>>  Send,
                                    Func<String, Task>                              Close)
@@ -407,7 +335,7 @@ namespace cloud.charging.open.GridOperator
                                if (endpoint is not null && endpointsThatAsked.TryAdd(endpoint, 0))
                                    TellWhatWaits(Entry.Id);
 
-                               return AskTheVTN(Entry, Login, Transport, RemoteSocket, action, payload, cancellationToken);
+                               return AskTheVTN(Entry, Login, Transport, IPSocket.TryParse(Peer) ?? IPSocket.Zero, action, payload, cancellationToken);
 
                            }
                        ) {
@@ -417,7 +345,7 @@ namespace cloud.charging.open.GridOperator
             venMessageSessions [Key]       = new VENMessageSession(Entry, VENDoor.Of(Entry), Login, Transport, endpoint, Close);
             venMessageEndpoints[Entry.Id]  = endpoint;
 
-            VENCameIn(Entry, Login, RemoteSocket, Transport, "speaking the JSON messages of OpenADR");
+            VENCameIn(Entry, Login, Peer, Transport, "speaking the JSON messages of OpenADR");
 
             if (NotificationsWaitingFor(Entry.Id) is Int32 waiting and > 0)
                 Log.Info($"'{Login}' is told of {waiting} notification{(waiting == 1 ? "" : "s")} that waited for it, once it asks something.", "openadr", "subscription", "messages");
@@ -440,7 +368,7 @@ namespace cloud.charging.open.GridOperator
 
             venMessageEndpoints.TryRemove(KeyValuePair.Create(session.Entry.Id, session.Endpoint));
 
-            VENWentOut(session.Entry, session.Login, session.Transport);
+            VENWentOut(session.Login, session.Transport);
 
         }
 

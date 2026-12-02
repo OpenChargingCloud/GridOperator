@@ -18,6 +18,7 @@
 #region Usings
 
 using System.Net;
+using System.Net.Sockets;
 using System.Net.Http.Headers;
 
 using Newtonsoft.Json.Linq;
@@ -31,7 +32,9 @@ using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 using cloud.charging.open.protocols.WWCP.Node.OpenADR;
 using cloud.charging.open.protocols.WWCP.Node.Streams;
 using cloud.charging.open.protocols.WWCP.Node.TestKit;
+using cloud.charging.open.protocols.WWCP.Node.Logging;
 using cloud.charging.open.protocols.WWCP.Node.Connections;
+using cloud.charging.open.protocols.WWCP.Node.Systemd;
 
 #endregion
 
@@ -60,14 +63,17 @@ namespace cloud.charging.open.GridOperator.Tests
         /// port of its own, two grid connection points and a local controller
         /// behind each.
         /// </summary>
-        private async Task<GridOperator> AStartedGrid()
+        /// <param name="HandedOver">A socket systemd would have handed over for the WebSocket port of OpenADR, whose port it is then.</param>
+        private async Task<GridOperator> AStartedGrid(Socket? HandedOver = null)
         {
 
             var grid = await TestPorts.StartedOnFreshPorts(() => {
 
-                           venPort = TestPorts.Free();
+                           venPort = HandedOver?.LocalEndPoint is IPEndPoint endPoint
+                                         ? IPPort.Parse((UInt16) endPoint.Port)
+                                         : TestPorts.Free();
 
-                           return GridOperatorFrom(
+                           var made = GridOperatorFrom(
                                       new JObject(
                                           new JProperty("nts",             new JObject(new JProperty("groups", new JObject(new JProperty("legal", new JObject(new JProperty("enabled", false))))))),
                                           new JProperty("gridOperator",    new JObject(new JProperty("@id", "DE*SWJ"), new JProperty("name", "Netze Beispielstadt"))),
@@ -79,6 +85,11 @@ namespace cloud.charging.open.GridOperator.Tests
                                           ))
                                       ).ToString()
                                   );
+
+                           if (HandedOver is not null)
+                               made.HandedOverSockets = new SystemdSockets([ new HandedOverSocket("openadr", HandedOver) ]);
+
+                           return made;
 
                        });
 
@@ -217,6 +228,57 @@ namespace cloud.charging.open.GridOperator.Tests
                 });
 
             }
+
+        }
+
+        #endregion
+
+        #region TheWebSocketPort_AcceptsOnTheSocketSystemdHandedOver()
+
+        /// <summary>
+        /// Started by systemd with the socket of the WebSocket port of OpenADR
+        /// (GridOperatorCLI --systemd-socket), the grid operator accepts its
+        /// local controllers on that socket rather than binding one of its own,
+        /// says so - and leaves it open when it stops: it is the unit's.
+        /// </summary>
+        [Test]
+        public async Task TheWebSocketPort_AcceptsOnTheSocketSystemdHandedOver()
+        {
+
+            using var handedOver = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+
+            handedOver.Bind(new IPEndPoint(System.Net.IPAddress.Loopback, 0));
+            handedOver.Listen(16);
+
+            var grid      = await AStartedGrid(handedOver);
+            var password  = AVENThatConnects(grid, "lc-1", "lc-paradies");
+
+            var (client, status, webSocket) = await Tunnel("lc-1", password);
+
+            Assert.That(client, Is.Not.Null, $"The WebSocket was refused: {status}.");
+
+            using (client)
+            await using (webSocket)
+            {
+
+                var vens  = await client!.GetAsync("openadr3/vens");
+                var said  = grid.Log.Recent(500).Where(entry => entry.Tags.Contains("systemd")).ToArray();
+
+                Assert.Multiple(() => {
+
+                    Assert.That(vens.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+
+                    Assert.That(said, Has.Some.Matches<LogEntry>(entry => entry!.Message.StartsWith("The WebSocket server of OpenADR accepts on the socket systemd handed over")));
+                    Assert.That(said, Has.None.Matches<LogEntry>(entry => entry!.Message.Contains("no listener of this")));
+
+                });
+
+            }
+
+            await grid.DisposeAsync();
+            gridOperator = null;
+
+            Assert.That(handedOver.SafeHandle.IsClosed, Is.False, "the socket is the unit's");
 
         }
 

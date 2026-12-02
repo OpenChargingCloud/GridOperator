@@ -129,8 +129,11 @@ namespace cloud.charging.open.GridOperator.OpenADR
                              GridOperator  GridOperator,
                              HTTPPath      RootPath)
 
+            // Its log where the node's APIs keep theirs, not below the
+            // program: read-only under systemd (ProtectSystem=strict).
             : base(HTTPServer,
-                   RootPath: RootPath)
+                   RootPath:     RootPath,
+                   LoggingPath:  GridOperator.AccountsPath)
 
         {
 

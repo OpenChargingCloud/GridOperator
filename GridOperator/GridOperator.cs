@@ -316,23 +316,16 @@ namespace cloud.charging.open.GridOperator
         #endregion
 
 
-        #region (protected override) OnListening() / OnStopping()
+        #region (protected override) OnStopping()
 
         /// <summary>
-        /// Begin listening for the local controllers that connect over a
-        /// WebSocket or over SSH, once the web interface has its port.
-        /// </summary>
-        protected override Task OnListening()
-
-            => StartVENServer();
-
-        /// <summary>
-        /// Let go of the local controllers connected over a WebSocket or over
-        /// SSH, before the node stops its web interface.
+        /// Let go of what is served to the local controllers connected over a
+        /// WebSocket or over SSH, before the node stops its servers - which it
+        /// starts itself, once its web interface listens.
         /// </summary>
         protected override Task OnStopping()
 
-            => StopVENServer();
+            => StopVENs();
 
         #endregion
 
