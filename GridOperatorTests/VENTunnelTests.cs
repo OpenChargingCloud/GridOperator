@@ -489,7 +489,27 @@ namespace cloud.charging.open.GridOperator.Tests
 
                 Assert.That(grid.VENLoginsIn, Does.Not.Contain("lc-1"), $"The tunnel was not let go of, its connection {Change}.");
 
-                Assert.That(async () => await client.GetAsync("openadr3/programs"), Throws.Exception, "The tunnel still answers.");
+                // The node tells of a change of the connections on a thread of
+                // its own, after its lock: a connection that is removed is no
+                // longer among the logins in at once, while the tunnel it let in
+                // is let go of a moment later. Until then it may still answer.
+                var answers = true;
+
+                while (answers && DateTimeOffset.UtcNow < until)
+                {
+                    try
+                    {
+                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                        using var answer  = await client.GetAsync("openadr3/programs", timeout.Token);
+                        await Task.Delay(50);
+                    }
+                    catch
+                    {
+                        answers = false;
+                    }
+                }
+
+                Assert.That(answers, Is.False, $"The tunnel still answers, its connection {Change}.");
 
             }
 
