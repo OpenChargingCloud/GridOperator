@@ -286,7 +286,6 @@ namespace cloud.charging.open.GridOperator
                 new ConnectionRules {
                     Types                  = [ ConnectionType.VEN ],
                     Outbound               = false,
-                    OCPP1_6                = false,
                     NamesTheNodeItLeadsTo  = false
                 },
                 $"gridoperator@{Environment.MachineName}",
