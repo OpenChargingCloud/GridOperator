@@ -34,6 +34,7 @@ using cloud.charging.open.protocols.WWCP.POI;
 using cloud.charging.open.protocols.WWCP.Node.TestKit;
 
 using cloud.charging.open.GridOperator.POI;
+using org.GraphDefined.Vanaheimr.COSE;
 
 using POIGridOperator = cloud.charging.open.protocols.WWCP.POI.GridOperator;
 
